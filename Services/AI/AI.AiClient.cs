@@ -14,7 +14,9 @@ namespace Alexander.Services.AI;
 public sealed class AiClient(
 	IAiClientStore clientStore,
 	IEnumerable<IAiProvider> providers,
-	IOutputWriter output) : IAiClient {
+	AiPricing pricing,
+	IOutputWriter output,
+	IAppLog log) : IAiClient {
 
 	private readonly Dictionary<string, IAiProvider> providersByName =
 		providers.ToDictionary(
@@ -27,16 +29,76 @@ public sealed class AiClient(
 		CancellationToken cancellationToken) {
 
 		var profile = await clientStore.ResolveAsync(clientId, cancellationToken);
+		return (await SendAsync(profile, messages, printGuidance: true, cancellationToken)).Text;
+	}
+
+	// As AskAsync (the profile's own system prompt, the 429 guidance
+	// printed), with the reply's token usage.
+	public async Task<AiReply> AskWithUsageAsync(
+		string? clientId,
+		IReadOnlyList<ChatMessage> messages,
+		CancellationToken cancellationToken) {
+
+		var profile = await clientStore.ResolveAsync(clientId, cancellationToken);
+		return await SendAsync(profile, messages, printGuidance: true, cancellationToken);
+	}
+
+	public async Task<AiReply> AskDetailedAsync(
+		string? clientId,
+		string systemPrompt,
+		IReadOnlyList<ChatMessage> messages,
+		CancellationToken cancellationToken) {
+
+		var profile = (await clientStore.ResolveAsync(clientId, cancellationToken)).WithSystemPrompt(systemPrompt);
+		return await SendAsync(profile, messages, printGuidance: false, cancellationToken);
+	}
+
+	// Every AI request goes through here. Limits are checked first, and a
+	// request that would break one isn't sent: today's spending against
+	// the daily cap (ai-prices.json), and the provider's own request and
+	// token limits as its last response reported them. A refused request
+	// is not retried: the caller stops, and AiRequestException.Failure
+	// says why (rate limited, overloaded, out of credit). What a request
+	// cost is added to today's spend - a refused one too (the provider
+	// bills it), which is also logged with its request ID.
+	private async Task<AiReply> SendAsync(
+		AiClientProfile profile,
+		IReadOnlyList<ChatMessage> messages,
+		bool printGuidance,
+		CancellationToken cancellationToken) {
+
 		var provider = ResolveProvider(profile);
 
 		AiHttp.ValidateProfile(profile);
+		await pricing.EnforceDailyCapAsync(cancellationToken);
+		AiRateLimits.EnsureAvailable(profile);
 
 		try {
-			return await provider.SendAsync(profile, messages, cancellationToken);
+			var reply = await provider.SendAsync(profile, messages, cancellationToken);
+			await pricing.RecordAsync(reply.Model, reply.InputTokens, reply.OutputTokens, cancellationToken);
+			return reply;
+		}
+		catch (AiRefusalException refusal) {
+			log.WriteLine(refusal.Describe());
+
+			// Not cancellable: it's been billed, so it's counted either way.
+			await pricing.RecordAsync(refusal.Usage.Model, refusal.Usage.InputTokens, refusal.Usage.OutputTokens, CancellationToken.None);
+			throw;
+		}
+		catch (AiEmptyReplyException empty) {
+			// No answer, but billed all the same (thinking tokens): counted and logged.
+			log.WriteLine(empty.Describe());
+			await pricing.RecordAsync(empty.Usage.Model, empty.Usage.InputTokens, empty.Usage.OutputTokens, CancellationToken.None);
+			throw;
 		}
 		catch (AiRequestException exception) {
-			await ProviderGuidanceWriter.PrintIfAvailableAsync(
-				output, provider, profile, exception.StatusCode);
+			// The 429 guidance is about going too fast - wrong for a
+			// used-up quota, whose message already says what to do.
+			if (printGuidance && exception.Failure != AiFailure.OutOfCredit) {
+				await ProviderGuidanceWriter.PrintIfAvailableAsync(
+					output, provider, profile, exception.StatusCode);
+			}
+
 			throw;
 		}
 	}
@@ -59,6 +121,45 @@ public sealed class AiClient(
 		}
 	}
 
+	// Whether this client's provider can run tool rounds (file tools).
+	public async Task<bool> SupportsToolsAsync(string? clientId, CancellationToken cancellationToken) {
+		var profile = await clientStore.ResolveAsync(clientId, cancellationToken);
+		return providersByName.TryGetValue(profile.Provider, out var provider) && provider is IAiToolProvider;
+	}
+
+	// One round of a tool-using conversation, under the same rules as any
+	// request: limits first, never retried, billed tokens (cache writes and
+	// reads weighed in) added to the spend, a refusal logged and counted.
+	public async Task<AiToolRound> SendToolRoundAsync(
+		string? clientId,
+		string systemPrompt,
+		System.Text.Json.Nodes.JsonArray messages,
+		System.Text.Json.Nodes.JsonArray tools,
+		bool noMoreTools,
+		CancellationToken cancellationToken) {
+
+		var profile = (await clientStore.ResolveAsync(clientId, cancellationToken)).WithSystemPrompt(systemPrompt);
+
+		if (ResolveProvider(profile) is not IAiToolProvider provider) {
+			throw new InvalidOperationException($"{profile.Provider} clients can't use file tools.");
+		}
+
+		AiHttp.ValidateProfile(profile);
+		await pricing.EnforceDailyCapAsync(cancellationToken);
+		AiRateLimits.EnsureAvailable(profile);
+
+		try {
+			var round = await provider.SendToolRoundAsync(profile, messages, tools, noMoreTools, cancellationToken);
+			await pricing.RecordAsync(round.Usage.Model, round.EffectiveInputTokens, round.Usage.OutputTokens, cancellationToken);
+			return round;
+		}
+		catch (AiRefusalException refusal) {
+			log.WriteLine(refusal.Describe());
+			await pricing.RecordAsync(refusal.Usage.Model, refusal.Usage.InputTokens, refusal.Usage.OutputTokens, CancellationToken.None);
+			throw;
+		}
+	}
+
 	private IAiProvider ResolveProvider(AiClientProfile profile) {
 		if (!providersByName.TryGetValue(profile.Provider, out var provider)) {
 			throw new InvalidOperationException(
@@ -74,8 +175,20 @@ public sealed class AiClientProfile {
 	public string Id { get; set; } = "";
 	public string Provider { get; set; } = "openai";
 	public string BaseUrl { get; set; } = "https://api.openai.com";
+	// The key, in memory. clients.json holds it encrypted instead
+	// (ApiKeyProtected); a plain one found there is from before that, and
+	// is encrypted the next time the file is read.
 	public string? ApiKey { get; set; }
+
+	// The saved key, encrypted for this Windows account (KeyProtection).
+	public string? ApiKeyProtected { get; set; }
+
 	public string? ApiKeyEnvironmentVariable { get; set; }
+
+	// A saved key this account can't decrypt (the file came from another
+	// account or PC): it has to be set again.
+	[System.Text.Json.Serialization.JsonIgnore]
+	public bool KeyUnreadable { get; set; }
 	public string Model { get; set; } = "gpt-4.1-mini";
 	public string? OrganizationId { get; set; }
 	public string? ProjectId { get; set; }
@@ -84,7 +197,23 @@ public sealed class AiClientProfile {
 		"You are a concise, helpful assistant, callable from the command " +
 		"line of a folder-automation tool. When given file content, focus " +
 		"your answer on it.";
+
+	// The same client for one request with another system prompt (a
+	// task's template); the saved profile is untouched.
+	public AiClientProfile WithSystemPrompt(string systemPrompt) {
+		var copy = Copy();
+		copy.SystemPrompt = systemPrompt;
+		return copy;
+	}
+
+	public AiClientProfile Copy() {
+		return (AiClientProfile)MemberwiseClone();
+	}
 }
+
+// A provider's answer: its text, the tokens it billed when it says (null
+// when it doesn't), and which client and model answered.
+public sealed record AiReply(string Text, int? InputTokens, int? OutputTokens, string ProfileId, string Provider, string Model);
 
 public interface IAiClient {
 	// clientId null means "use the configured default" (AppState.DefaultAiClientId).
@@ -93,11 +222,43 @@ public interface IAiClient {
 		IReadOnlyList<ChatMessage> messages,
 		CancellationToken cancellationToken);
 
+	// AskAsync with the reply's token usage (for printing what it cost).
+	Task<AiReply> AskWithUsageAsync(
+		string? clientId,
+		IReadOnlyList<ChatMessage> messages,
+		CancellationToken cancellationToken);
+
+	// systemPrompt replaces the profile's own for this request; the reply
+	// carries token usage, for showing what a request cost. Nothing is
+	// printed on failure: the caller shows the exception's reason.
+	Task<AiReply> AskDetailedAsync(
+		string? clientId,
+		string systemPrompt,
+		IReadOnlyList<ChatMessage> messages,
+		CancellationToken cancellationToken);
+
 	// profile is passed directly (not a clientId) so the caller can query
 	// a provider ad hoc, before ever saving a client profile for it.
 	Task<IReadOnlyList<string>> ListModelsAsync(
 		AiClientProfile profile,
 		CancellationToken cancellationToken);
+
+	// Tool use (file tools for AI steps): whether the client can, and one
+	// round. Defaults for clients that can't (test fakes, older code).
+	Task<bool> SupportsToolsAsync(string? clientId, CancellationToken cancellationToken) {
+		return Task.FromResult(false);
+	}
+
+	Task<AiToolRound> SendToolRoundAsync(
+		string? clientId,
+		string systemPrompt,
+		System.Text.Json.Nodes.JsonArray messages,
+		System.Text.Json.Nodes.JsonArray tools,
+		bool noMoreTools,
+		CancellationToken cancellationToken) {
+
+		throw new InvalidOperationException("This AI client can't use file tools.");
+	}
 }
 
 public interface IAiProvider {
@@ -108,7 +269,7 @@ public interface IAiProvider {
 	// adding a provider is a single self-contained addition.
 	string DefaultBaseUrl { get; }
 
-	Task<string> SendAsync(
+	Task<AiReply> SendAsync(
 		AiClientProfile profile,
 		IReadOnlyList<ChatMessage> messages,
 		CancellationToken cancellationToken);
@@ -178,6 +339,8 @@ public sealed class AiClientStore(
 			: "https://api.openai.com";
 	}
 
+	// Keys come back decrypted (in memory only). A plain key still in the
+	// file (saved before encryption) is encrypted there now.
 	public async Task<IReadOnlyList<AiClientProfile>> LoadAllAsync(
 		CancellationToken cancellationToken) {
 
@@ -185,7 +348,56 @@ public sealed class AiClientStore(
 			paths.ClientsFile,
 			cancellationToken);
 
-		return file?.Clients ?? Array.Empty<AiClientProfile>();
+		var clients = file?.Clients ?? Array.Empty<AiClientProfile>();
+		var plainOnDisk = false;
+
+		foreach (var client in clients) {
+			if (KeyProtection.IsProtected(client.ApiKeyProtected)) {
+				try {
+					client.ApiKey = KeyProtection.Unprotect(client.ApiKeyProtected!);
+				}
+				catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or FormatException or PlatformNotSupportedException) {
+					client.ApiKey = null;
+					client.KeyUnreadable = true;
+				}
+			} else if (!string.IsNullOrWhiteSpace(client.ApiKey)) {
+				plainOnDisk = true;
+			}
+		}
+
+		if (plainOnDisk && KeyProtection.IsAvailable) {
+			await WriteAsync(clients, cancellationToken);
+		}
+
+		return clients;
+	}
+
+	// Never writes a key in plain text where it can encrypt it; a key it
+	// couldn't decrypt is kept as it was, for the account that can.
+	private async Task WriteAsync(
+		IReadOnlyList<AiClientProfile> clients,
+		CancellationToken cancellationToken) {
+
+		var stored = clients.Select(client => {
+			var copy = client.Copy();
+
+			if (client.KeyUnreadable) {
+				copy.ApiKey = null;
+			} else if (!string.IsNullOrWhiteSpace(client.ApiKey) && KeyProtection.IsAvailable) {
+				copy.ApiKeyProtected = KeyProtection.Protect(client.ApiKey);
+				copy.ApiKey = null;
+			} else if (string.IsNullOrWhiteSpace(client.ApiKey)) {
+				copy.ApiKey = null;
+				copy.ApiKeyProtected = null;
+			}
+
+			return copy;
+		}).ToList();
+
+		await JsonFiles.WriteAsync(
+			paths.ClientsFile,
+			new AiClientProfileFile(stored),
+			cancellationToken);
 	}
 
 	public async Task<AiClientProfile?> LoadAsync(
@@ -235,10 +447,12 @@ public sealed class AiClientStore(
 			clients.Add(profile);
 		}
 
-		await JsonFiles.WriteAsync(
-			paths.ClientsFile,
-			new AiClientProfileFile(clients),
-			cancellationToken);
+		// A new key (or none) replaces one that couldn't be read.
+		if (profile.ApiKey is not null || profile.ApiKeyEnvironmentVariable is not null) {
+			profile.KeyUnreadable = false;
+		}
+
+		await WriteAsync(clients, cancellationToken);
 	}
 }
 
@@ -290,7 +504,7 @@ public sealed class OpenAiResponsesProvider(
 		return StatusGuidanceLookup.Resolve(Guidance, ServerErrorGuidance, statusCode);
 	}
 
-	public async Task<string> SendAsync(
+	public async Task<AiReply> SendAsync(
 		AiClientProfile profile,
 		IReadOnlyList<ChatMessage> messages,
 		CancellationToken cancellationToken) {
@@ -325,7 +539,7 @@ public sealed class OpenAiResponsesProvider(
 			&& directText.ValueKind == JsonValueKind.String
 			&& !string.IsNullOrWhiteSpace(directText.GetString())) {
 
-			return directText.GetString()!.Trim();
+			return AiHttp.Reply(profile, directText.GetString()!.Trim(), root, "input_tokens", "output_tokens");
 		}
 
 		var parts = new List<string>();
@@ -355,7 +569,7 @@ public sealed class OpenAiResponsesProvider(
 				"The provider returned no text response.");
 		}
 
-		return string.Join(Environment.NewLine, parts).Trim();
+		return AiHttp.Reply(profile, string.Join(Environment.NewLine, parts).Trim(), root, "input_tokens", "output_tokens");
 	}
 
 	public async Task<IReadOnlyList<string>> ListModelsAsync(
@@ -374,10 +588,15 @@ public sealed class OpenAiResponsesProvider(
 
 // Talks to Anthropic's native Messages API (api.anthropic.com/v1/messages).
 public sealed class ClaudeProvider(
-	IHttpClientFactory httpClientFactory) : IAiProvider {
+	IHttpClientFactory httpClientFactory) : IAiProvider, IAiToolProvider {
 
 	// The Messages API requires max_tokens; there is no server-side default.
-	private const int MaxTokens = 4096;
+	// Current models (Opus 5.5...) always think first, and the thinking
+	// counts toward this: too low, and a hard question uses it all up
+	// thinking, with no answer written (stop_reason max_tokens). 16,000 is
+	// the recommended ceiling for a request that isn't streamed. It's a
+	// ceiling, not a charge: only what's written is billed.
+	public const int MaxTokens = 16000;
 	private const string ApiVersion = "2023-06-01";
 
 	public string Name => "claude";
@@ -408,7 +627,75 @@ public sealed class ClaudeProvider(
 		return StatusGuidanceLookup.Resolve(Guidance, ServerErrorGuidance, statusCode);
 	}
 
-	public async Task<string> SendAsync(
+	// One tool round (IAiToolProvider). The conversation is cached
+	// (top-level cache_control), so each round re-reads earlier ones at a
+	// tenth of the price. The reply's content goes back unchanged -
+	// thinking blocks must be passed back as they came.
+	public async Task<AiToolRound> SendToolRoundAsync(
+		AiClientProfile profile,
+		System.Text.Json.Nodes.JsonArray messages,
+		System.Text.Json.Nodes.JsonArray tools,
+		bool noMoreTools,
+		CancellationToken cancellationToken) {
+
+		var payload = new System.Text.Json.Nodes.JsonObject {
+			["model"] = profile.Model,
+			["max_tokens"] = MaxTokens,
+			["messages"] = messages.DeepClone(),
+			["tools"] = tools.DeepClone(),
+			["cache_control"] = new System.Text.Json.Nodes.JsonObject { ["type"] = "ephemeral" }
+		};
+
+		if (!string.IsNullOrWhiteSpace(profile.SystemPrompt)) {
+			payload["system"] = profile.SystemPrompt;
+		}
+
+		if (noMoreTools) {
+			payload["tool_choice"] = new System.Text.Json.Nodes.JsonObject { ["type"] = "none" };
+		}
+
+		string? requestId = null;
+
+		using var document = await AiHttp.PostAsync(
+			httpClientFactory,
+			profile,
+			"messages",
+			payload,
+			cancellationToken,
+			request => request.Headers.Add("anthropic-version", ApiVersion),
+			response => requestId = AiHttp.RequestId(response));
+
+		var root = document.RootElement;
+		var stopReason = root.TryGetProperty("stop_reason", out var reason) && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null;
+		var content = root.TryGetProperty("content", out var blocks) && blocks.ValueKind == JsonValueKind.Array
+			? (System.Text.Json.Nodes.JsonNode.Parse(blocks.GetRawText()) as System.Text.Json.Nodes.JsonArray ?? [])
+			: [];
+
+		var text = string.Join(Environment.NewLine, content
+			.OfType<System.Text.Json.Nodes.JsonObject>()
+			.Where(block => (string?)block["type"] == "text")
+			.Select(block => (string?)block["text"] ?? "")).Trim();
+
+		var usage = AiHttp.Reply(profile, text, root, "input_tokens", "output_tokens");
+
+		if (stopReason == "refusal") {
+			var usual = new HashSet<string>(StringComparer.Ordinal) { "id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage", "container" };
+			var extra = string.Join(", ", root.EnumerateObject()
+				.Where(property => !usual.Contains(property.Name) && property.Value.ValueKind != JsonValueKind.Null)
+				.Select(property => $"{property.Name}: {property.Value.GetRawText()}"));
+
+			throw new AiRefusalException(usage, requestId, root.TryGetProperty("id", out var id) ? id.GetString() : null, stopReason, extra.Length == 0 ? null : extra, text);
+		}
+
+		int Count(string name) {
+			return root.TryGetProperty("usage", out var counts) && counts.ValueKind == JsonValueKind.Object
+				&& counts.TryGetProperty(name, out var value) && value.TryGetInt32(out var number) ? number : 0;
+		}
+
+		return new AiToolRound(content, stopReason, usage, Count("cache_read_input_tokens"), Count("cache_creation_input_tokens"));
+	}
+
+	public async Task<AiReply> SendAsync(
 		AiClientProfile profile,
 		IReadOnlyList<ChatMessage> messages,
 		CancellationToken cancellationToken) {
@@ -439,6 +726,8 @@ public sealed class ClaudeProvider(
 			messages = history
 		};
 
+		string? requestId = null;
+
 		using var document = await AiHttp.PostAsync(
 			httpClientFactory,
 			profile,
@@ -447,16 +736,10 @@ public sealed class ClaudeProvider(
 			cancellationToken,
 			request => {
 				request.Headers.Add("anthropic-version", ApiVersion);
-			});
+			},
+			response => requestId = AiHttp.RequestId(response));
 
 		var root = document.RootElement;
-
-		if (root.TryGetProperty("stop_reason", out var stopReason)
-			&& stopReason.GetString() == "refusal") {
-
-			throw new InvalidOperationException("The provider refused this request.");
-		}
-
 		var parts = new List<string>();
 
 		if (root.TryGetProperty("content", out var content)
@@ -473,12 +756,54 @@ public sealed class ClaudeProvider(
 			}
 		}
 
-		if (parts.Count == 0) {
-			throw new InvalidOperationException(
-				"The provider returned no text response.");
+		var answer = string.Join(Environment.NewLine, parts).Trim();
+
+		// Declined: billed all the same, so the usage goes with it; and
+		// whatever else the reply says about why (any fields beyond the
+		// usual ones), for the log.
+		if (root.TryGetProperty("stop_reason", out var stopReason)
+			&& stopReason.ValueKind == JsonValueKind.String
+			&& stopReason.GetString() == "refusal") {
+
+			var usual = new HashSet<string>(StringComparer.Ordinal) {
+				"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage", "container"
+			};
+
+			var extra = string.Join(", ", root.EnumerateObject()
+				.Where(property => !usual.Contains(property.Name) && property.Value.ValueKind != JsonValueKind.Null)
+				.Select(property => {
+					var raw = property.Value.GetRawText();
+					return $"{property.Name}: {(raw.Length <= 2000 ? raw : raw[..2000] + " …")}";
+				}));
+
+			throw new AiRefusalException(
+				AiHttp.Reply(profile, answer, root, "input_tokens", "output_tokens"),
+				requestId,
+				root.TryGetProperty("id", out var id) ? id.GetString() : null,
+				stopReason.GetString(),
+				extra.Length == 0 ? null : extra,
+				answer);
 		}
 
-		return string.Join(Environment.NewLine, parts).Trim();
+		// No text at all - typically the whole allowance went on thinking
+		// (stop_reason max_tokens). Billed, so counted and logged, and the
+		// message says which it was.
+		if (parts.Count == 0 || answer.Length == 0) {
+			var blocks = content.ValueKind == JsonValueKind.Array
+				? string.Join(", ", content.EnumerateArray()
+					.Select(item => item.TryGetProperty("type", out var type) ? type.GetString() ?? "?" : "?"))
+				: "";
+
+			throw new AiEmptyReplyException(
+				AiHttp.Reply(profile, "", root, "input_tokens", "output_tokens"),
+				requestId,
+				root.TryGetProperty("id", out var id) ? id.GetString() : null,
+				root.TryGetProperty("stop_reason", out var reason) && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null,
+				blocks.Length == 0 ? "nothing" : blocks,
+				MaxTokens);
+		}
+
+		return AiHttp.Reply(profile, answer, root, "input_tokens", "output_tokens");
 	}
 
 	public async Task<IReadOnlyList<string>> ListModelsAsync(
@@ -534,7 +859,7 @@ public sealed class OpenAiCompatibleProvider(
 		return StatusGuidanceLookup.Resolve(Guidance, ServerErrorGuidance, statusCode);
 	}
 
-	public async Task<string> SendAsync(
+	public async Task<AiReply> SendAsync(
 		AiClientProfile profile,
 		IReadOnlyList<ChatMessage> messages,
 		CancellationToken cancellationToken) {
@@ -567,7 +892,7 @@ public sealed class OpenAiCompatibleProvider(
 					&& content.ValueKind == JsonValueKind.String
 					&& !string.IsNullOrWhiteSpace(content.GetString())) {
 
-					return content.GetString()!.Trim();
+					return AiHttp.Reply(profile, content.GetString()!.Trim(), root, "prompt_tokens", "completion_tokens");
 				}
 			}
 		}
@@ -636,12 +961,143 @@ public static class ProviderGuidanceWriter {
 // run the provider's walkthrough) without parsing the message string.
 public sealed class AiRequestException(
 	HttpStatusCode statusCode,
-	string message) : InvalidOperationException(message) {
+	string message,
+	AiFailure failure = AiFailure.Other,
+	string? errorType = null,
+	TimeSpan? retryAfter = null) : InvalidOperationException(message) {
 
 	public HttpStatusCode StatusCode { get; } = statusCode;
+
+	// What kind of refusal it was, so callers (and people) know whether
+	// waiting helps.
+	public AiFailure Failure { get; } = failure;
+
+	// The provider's own error type, e.g. rate_limit_error or
+	// insufficient_quota - only the type, never its message text.
+	public string? ErrorType { get; } = errorType;
+
+	// How long the provider asked to wait (its retry-after header).
+	public TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
+public enum AiFailure {
+	Other,
+
+	// Too many requests for now; waiting helps.
+	RateLimited,
+
+	// The provider is busy; trying again shortly helps.
+	Overloaded,
+
+	// Out of credit, over the plan, or over a spending limit; waiting
+	// doesn't help - the account needs topping up or the limit raising.
+	OutOfCredit
+}
+
+// Alexander's own limits (ai-prices.json) refused the request before it
+// was sent.
+public sealed class AiLimitException(string message) : InvalidOperationException(message);
+
+// The provider answered but declined to (Anthropic's stop_reason
+// "refusal"). It still bills the tokens, so Usage comes along for the spend
+// to count; the rest goes to logs.txt, to look into why. Still an
+// InvalidOperationException, so callers that show why an AI step stopped
+// carry on as before.
+public sealed class AiRefusalException(
+	AiReply usage,
+	string? requestId,
+	string? messageId,
+	string? stopReason,
+	string? extraFields,
+	string? partialText)
+	: InvalidOperationException(
+		"The provider refused this request." +
+		(requestId is null ? "" : $" Request ID {requestId}.") +
+		$" Details are in {LogFile}") {
+
+	// Where FileAppLog writes (AppPaths.LogsFile); the full path, so the
+	// GUI can show it as a link.
+	public static string LogFile => Path.Combine(
+		Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Alexander", "state", "logs.txt");
+
+	public AiReply Usage { get; } = usage;
+	public string? RequestId { get; } = requestId;
+
+	// For logs.txt, one entry. Partial text: what it had written before it
+	// stopped, if anything (cut short).
+	public string Describe() {
+		const int MaxPartial = 500;
+
+		var lines = new List<string> {
+			$"AI refusal: {Usage.Provider} {Usage.Model} (client {Usage.ProfileId}), stop_reason {stopReason ?? "?"}",
+			$"  request ID: {RequestId ?? "(none sent)"}, message ID: {messageId ?? "(none)"}",
+			$"  tokens: {Usage.InputTokens?.ToString() ?? "?"} in, {Usage.OutputTokens?.ToString() ?? "?"} out (counted in the spend)"
+		};
+
+		if (!string.IsNullOrWhiteSpace(extraFields)) {
+			lines.Add($"  other fields in the reply: {extraFields}");
+		}
+
+		lines.Add(string.IsNullOrWhiteSpace(partialText)
+			? "  partial text: (none)"
+			: $"  partial text ({partialText.Length:N0} chars): {(partialText.Length <= MaxPartial ? partialText : partialText[..MaxPartial] + " …").ReplaceLineEndings(" / ")}");
+
+		return string.Join(Environment.NewLine, lines);
+	}
+}
+
+// The provider answered with no text - Anthropic's reply held only a
+// thinking block, or nothing. Usually stop_reason "max_tokens": it spent
+// the whole allowance thinking before writing anything. Billed like any
+// reply, so Usage comes along for the spend; the details go to logs.txt.
+public sealed class AiEmptyReplyException(
+	AiReply usage,
+	string? requestId,
+	string? messageId,
+	string? stopReason,
+	string blocks,
+	int maxTokens)
+	: InvalidOperationException(Explain(usage, requestId, stopReason, maxTokens)) {
+
+	public AiReply Usage { get; } = usage;
+
+	private static string Explain(AiReply usage, string? requestId, string? stopReason, int maxTokens) {
+		var billed = usage.OutputTokens is { } output ? $" It was billed for {output:N0} output tokens." : "";
+		var id = requestId is null ? "" : $" Request ID {requestId}.";
+
+		return stopReason == "max_tokens"
+			? $"The AI used its whole {maxTokens:N0}-token allowance thinking and was cut off before it wrote an answer.{billed} " +
+				$"Ask for less in one step (split it into smaller ones), or try again.{id}"
+			: $"The provider returned no text (stop reason: {stopReason ?? "none given"}).{billed}{id} Details are in {AiRefusalException.LogFile}";
+	}
+
+	public string Describe() {
+		return string.Join(Environment.NewLine,
+			$"AI empty reply: {Usage.Provider} {Usage.Model} (client {Usage.ProfileId}), stop_reason {stopReason ?? "?"}, max_tokens {maxTokens}",
+			$"  request ID: {requestId ?? "(none sent)"}, message ID: {messageId ?? "(none)"}",
+			$"  tokens: {Usage.InputTokens?.ToString() ?? "?"} in, {Usage.OutputTokens?.ToString() ?? "?"} out (counted in the spend)",
+			$"  content blocks: {blocks}");
+	}
 }
 
 public static class AiHttp {
+	// The reply plus the provider's usage block, when it sent one: each
+	// API names the two counts its own way (usage.input_tokens/output_tokens
+	// for Anthropic and OpenAI Responses, prompt_tokens/completion_tokens
+	// for Chat Completions).
+	public static AiReply Reply(AiClientProfile profile, string text, JsonElement root, string inputName, string outputName) {
+		int? Count(string name) {
+			return root.TryGetProperty("usage", out var usage)
+				&& usage.ValueKind == JsonValueKind.Object
+				&& usage.TryGetProperty(name, out var value)
+				&& value.TryGetInt32(out var count)
+					? count
+					: null;
+		}
+
+		return new AiReply(text, Count(inputName), Count(outputName), profile.Id, profile.Provider, profile.Model);
+	}
+
 	public static void ValidateProfile(AiClientProfile profile) {
 		if (string.IsNullOrWhiteSpace(profile.Model)) {
 			throw new InvalidOperationException("A model is required.");
@@ -721,10 +1177,28 @@ public static class AiHttp {
 		}
 
 		if (!string.IsNullOrWhiteSpace(profile.ApiKey)) {
-			return "This profile has a literal key saved (value hidden).";
+			return KeyProtection.IsAvailable
+				? "This profile has a key saved, encrypted for this Windows account (value hidden)."
+				: "This profile has a literal key saved (value hidden).";
+		}
+
+		if (profile.KeyUnreadable) {
+			return "This profile's saved key was encrypted by another Windows account or PC and can't be read here - set it again.";
 		}
 
 		return "This profile has no key configured at all.";
+	}
+
+	// The provider's ID for one request, for its support or logs: Anthropic's
+	// "request-id", OpenAI's "x-request-id".
+	public static string? RequestId(HttpResponseMessage response) {
+		foreach (var name in new[] { "request-id", "x-request-id" }) {
+			if (response.Headers.TryGetValues(name, out var values) && values.FirstOrDefault() is { Length: > 0 } id) {
+				return id;
+			}
+		}
+
+		return null;
 	}
 
 	public static async Task<JsonDocument> PostAsync(
@@ -733,7 +1207,8 @@ public static class AiHttp {
 		string resource,
 		object payload,
 		CancellationToken cancellationToken,
-		Action<HttpRequestMessage>? configureRequest = null) {
+		Action<HttpRequestMessage>? configureRequest = null,
+		Action<HttpResponseMessage>? inspectResponse = null) {
 
 		using var client = httpClientFactory.CreateClient("Ai");
 
@@ -747,7 +1222,7 @@ public static class AiHttp {
 		ApplyAuthentication(request, profile);
 		configureRequest?.Invoke(request);
 
-		return await SendAsync(client, request, cancellationToken);
+		return await SendAsync(client, request, profile, cancellationToken, inspectResponse);
 	}
 
 	public static async Task<JsonDocument> GetAsync(
@@ -766,7 +1241,7 @@ public static class AiHttp {
 		ApplyAuthentication(request, profile);
 		configureRequest?.Invoke(request);
 
-		return await SendAsync(client, request, cancellationToken);
+		return await SendAsync(client, request, profile, cancellationToken);
 	}
 
 	// Pulls the "id" field out of a { "data": [ { "id": "..." }, ... ] }
@@ -818,6 +1293,12 @@ public static class AiHttp {
 			"claude",
 			StringComparison.OrdinalIgnoreCase);
 
+		if (string.IsNullOrWhiteSpace(apiKey) && profile.KeyUnreadable) {
+			throw new InvalidOperationException(
+				$"The key saved for '{profile.Id}' was encrypted by another Windows account or PC and can't be read here. " +
+				$"Set it again: /ai set --id {profile.Id} --api-key (you'll be asked for it, hidden).");
+		}
+
 		if (string.IsNullOrWhiteSpace(apiKey)
 			&& (isClaude
 				|| string.Equals(
@@ -859,21 +1340,98 @@ public static class AiHttp {
 	private static async Task<JsonDocument> SendAsync(
 		HttpClient client,
 		HttpRequestMessage request,
-		CancellationToken cancellationToken) {
+		AiClientProfile profile,
+		CancellationToken cancellationToken,
+		Action<HttpResponseMessage>? inspectResponse = null) {
 
 		using var response = await client.SendAsync(request, cancellationToken);
 
 		if (!response.IsSuccessStatusCode) {
-			// Avoid echoing arbitrary provider bodies or credentials.
-			throw new AiRequestException(
-				response.StatusCode,
-				$"AI request failed with HTTP {(int)response.StatusCode} " +
-				$"({response.StatusCode}).");
+			var failure = await FailureAsync(response, cancellationToken);
+			AiRateLimits.Record(profile, response, failure.RetryAfter);
+			throw failure;
 		}
+
+		AiRateLimits.Record(profile, response);
+		inspectResponse?.Invoke(response);
 
 		var body = await response.Content.ReadAsStringAsync(cancellationToken);
 
 		return JsonDocument.Parse(body);
+	}
+
+	// Says what kind of refusal it was and whether waiting helps. Only the
+	// provider's error type is shown, never its message text (it can echo
+	// request content or account details); the message is only searched
+	// for the out-of-credit wording, since Anthropic reports a low balance
+	// as a plain 400 invalid_request_error.
+	private static async Task<AiRequestException> FailureAsync(HttpResponseMessage response, CancellationToken cancellationToken) {
+		var status = response.StatusCode;
+		string? type = null;
+		var mentionsCredit = false;
+
+		try {
+			var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+			if (body.Length < 65_536) {
+				using var document = JsonDocument.Parse(body);
+
+				if (document.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object) {
+					// OpenAI puts the specific reason in code, Anthropic in type.
+					type = Text(error, "code") ?? Text(error, "type");
+
+					mentionsCredit = Text(error, "message") is { } said
+						&& (said.Contains("credit balance", StringComparison.OrdinalIgnoreCase)
+							|| said.Contains("billing", StringComparison.OrdinalIgnoreCase)
+							|| said.Contains("quota", StringComparison.OrdinalIgnoreCase));
+				}
+			}
+		}
+		catch (JsonException) {
+			// Not JSON: the status code alone has to do.
+		}
+
+		type = type is not null && type.Length <= 64 && type.All(character => char.IsLetterOrDigit(character) || character is '_' or '-' or '.')
+			? type
+			: null;
+
+		var failure =
+			(int)status == 402 || mentionsCredit || type is "insufficient_quota" or "billing_hard_limit_reached" or "billing_not_active"
+				? AiFailure.OutOfCredit
+			: status == HttpStatusCode.TooManyRequests || type is "rate_limit_error" or "rate_limit_exceeded"
+				? AiFailure.RateLimited
+			: (int)status is 529 or 503 || type is "overloaded_error"
+				? AiFailure.Overloaded
+			: AiFailure.Other;
+
+		var retryAfter = response.Headers.RetryAfter is { } header
+			? header.Delta ?? (header.Date is { } date ? date - DateTimeOffset.UtcNow : null)
+			: null;
+
+		if (retryAfter < TimeSpan.Zero) {
+			retryAfter = TimeSpan.Zero;
+		}
+
+		var code = $"HTTP {(int)status}{(type is null ? "" : $", {type}")}";
+
+		var message = failure switch {
+			AiFailure.OutOfCredit =>
+				$"The AI provider says this account is out of credit or over its plan or spending limit ({code}). " +
+				"Waiting won't help: add credit or raise the limit in the provider's console.",
+			AiFailure.RateLimited =>
+				$"The AI provider's rate limit was reached ({code}). " +
+				(retryAfter is { } wait ? $"It asks to wait {Math.Ceiling(wait.TotalSeconds):0} s before trying again." : "Wait a little and try again."),
+			AiFailure.Overloaded =>
+				$"The AI provider is overloaded right now ({code}). Try again shortly.",
+			_ =>
+				$"AI request failed with {code} ({status})."
+		};
+
+		return new AiRequestException(status, message, failure, type, retryAfter);
+
+		static string? Text(JsonElement element, string name) {
+			return element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+		}
 	}
 }
 

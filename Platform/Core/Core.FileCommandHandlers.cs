@@ -6,6 +6,8 @@ namespace Alexander.Core;
 public sealed class FileCommandHandlers(
 	CurrentFolderState folderState,
 	IStateStore stateStore,
+	UndoHistory undo,
+	AppPaths paths,
 	IOutputWriter output) : ICommandHandler {
 
 	// A file this size or larger isn't something /cat should dump raw
@@ -32,6 +34,7 @@ public sealed class FileCommandHandlers(
 			["/rm"] = Sync((self, command) => self.Remove(command)),
 			["/run"] = (self, command, ct) => self.RunFileAsync(command, ct),
 			["/exec"] = (self, command, ct) => self.RunShellCommandAsync(command, ct),
+			["/undo"] = (self, command, ct) => self.UndoAsync(command, ct),
 		};
 
 	// Adapts a synchronous handler to the async Handler shape.
@@ -65,14 +68,28 @@ public sealed class FileCommandHandlers(
 			throw new CommandValidationException($"No such folder: {target}");
 		}
 
-		folderState.Folder = target;
+		var previous = folderState.Folder;
+		await SetFolderAsync(target, cancellationToken);
 
-		var state = await stateStore.LoadAsync(cancellationToken);
-		state.CurrentFolder = target;
-		await stateStore.SaveAsync(state, cancellationToken);
+		undo.Push($"/cd {target}", async token => {
+			if (!Directory.Exists(previous)) {
+				throw new CommandValidationException($"{previous} no longer exists.");
+			}
+
+			await SetFolderAsync(previous, token);
+			return $"Back in {previous}.";
+		});
 
 		output.WriteLine(target);
 		return DtResult.Continue();
+	}
+
+	private async Task SetFolderAsync(string folder, CancellationToken cancellationToken) {
+		folderState.Folder = folder;
+
+		var state = await stateStore.LoadAsync(cancellationToken);
+		state.CurrentFolder = folder;
+		await stateStore.SaveAsync(state, cancellationToken);
 	}
 
 	private DtResult ListFolder(ParsedCommand command) {
@@ -144,19 +161,54 @@ public sealed class FileCommandHandlers(
 			target,
 			command.Flags.TryGetValue("--content", out var content) ? content : "");
 
+		// Undone only while it's still what /make wrote.
+		var written = File.GetLastWriteTimeUtc(target);
+		var length = new FileInfo(target).Length;
+
+		undo.Push($"/make {target}", _ => {
+			if (!File.Exists(target)) {
+				throw new CommandValidationException($"{target} is already gone.");
+			}
+
+			if (File.GetLastWriteTimeUtc(target) != written || new FileInfo(target).Length != length) {
+				throw new CommandValidationException($"{target} has changed since /make created it - delete it yourself if you mean to.");
+			}
+
+			File.Delete(target);
+			return Task.FromResult($"Deleted {target}.");
+		});
+
 		output.WriteLine($"Created {target}.");
 		return DtResult.Continue();
 	}
 
 	private DtResult MakeFolder(ParsedCommand command) {
 		var target = ResolveWithinCurrentFolder(command.Required("--path"));
+		var existed = Directory.Exists(target);
 
 		Directory.CreateDirectory(target);
 
-		output.WriteLine($"Created {target}.");
+		// Nothing to undo when it was already there.
+		if (!existed) {
+			undo.Push($"/mkdir {target}", _ => {
+				if (!Directory.Exists(target)) {
+					throw new CommandValidationException($"{target} is already gone.");
+				}
+
+				if (Directory.EnumerateFileSystemEntries(target).Any()) {
+					throw new CommandValidationException($"{target} isn't empty any more - empty it first.");
+				}
+
+				Directory.Delete(target);
+				return Task.FromResult($"Deleted {target}.");
+			});
+		}
+
+		output.WriteLine(existed ? $"{target} already exists." : $"Created {target}.");
 		return DtResult.Continue();
 	}
 
+	// Deleted files are moved to <app data>\Alexander\trash, not erased.
 	private DtResult Remove(ParsedCommand command) {
 		var target = ResolveWithinCurrentFolder(command.Required("--path"));
 
@@ -165,9 +217,28 @@ public sealed class FileCommandHandlers(
 				$"This deletes {target} - add --confirm to proceed.");
 		}
 
+		// Files go to Alexander's trash folder rather than away for good,
+		// so /undo can bring them back.
 		if (File.Exists(target)) {
-			File.Delete(target);
-			output.WriteLine($"Deleted {target}.");
+			var kept = Path.Combine(paths.GlobalRoot, "trash", $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}", Path.GetFileName(target));
+			Directory.CreateDirectory(Path.GetDirectoryName(kept)!);
+			File.Move(target, kept);
+
+			undo.Push($"/rm {target}", _ => {
+				if (File.Exists(target)) {
+					throw new CommandValidationException($"Something new is at {target} now - move it away first.");
+				}
+
+				if (!File.Exists(kept)) {
+					throw new CommandValidationException($"The deleted copy is gone from {kept}.");
+				}
+
+				Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+				File.Move(kept, target);
+				return Task.FromResult($"Restored {target}.");
+			});
+
+			output.WriteLine($"Deleted {target}. /undo brings it back.");
 			return DtResult.Continue();
 		}
 
@@ -178,11 +249,51 @@ public sealed class FileCommandHandlers(
 			}
 
 			Directory.Delete(target);
-			output.WriteLine($"Deleted {target}.");
+
+			// Empty, so undoing is just making it again.
+			undo.Push($"/rm {target}", _ => {
+				Directory.CreateDirectory(target);
+				return Task.FromResult($"Restored {target}.");
+			});
+
+			output.WriteLine($"Deleted {target}. /undo brings it back.");
 			return DtResult.Continue();
 		}
 
 		throw new CommandValidationException($"No such file or folder: {target}");
+	}
+
+	// The last change, reversed; --list shows what's there instead.
+	private async Task<DtResult> UndoAsync(
+		ParsedCommand command,
+		CancellationToken cancellationToken) {
+
+		if (command.Flags.ContainsKey("--list")) {
+			var steps = undo.Steps;
+
+			output.WriteLine(steps.Count == 0
+				? "Nothing to undo."
+				: $"Undo history, newest first:{Environment.NewLine}" +
+					string.Join(Environment.NewLine, steps.Reverse().Select((step, index) => $"  {index + 1}. {step.Description}")));
+
+			return DtResult.Continue();
+		}
+
+		if (undo.Pop() is not { } last) {
+			output.WriteLine("Nothing to undo.");
+			return DtResult.Continue();
+		}
+
+		try {
+			output.WriteLine($"Undid {last.Description}: {await last.Undo(cancellationToken)}");
+		}
+		catch (Exception exception) when (exception is CommandValidationException or IOException or UnauthorizedAccessException) {
+			// Kept, so it can be tried again once the problem's fixed.
+			undo.Restore(last);
+			throw new CommandValidationException($"Couldn't undo {last.Description}: {exception.Message}");
+		}
+
+		return DtResult.Continue();
 	}
 
 	private async Task<DtResult> RunFileAsync(
