@@ -1,7 +1,7 @@
 namespace Alexander.Core;
 
 // What /undo reverses: one step per command that changed something
-// (/mkdir, /make, /rm, /cd), newest last. Lives as long as this Core
+// (/mkdir, /make, /rm, /copy, /move, /cd), newest last. Lives as long as this Core
 // generation - /rebuild starts an empty history.
 public sealed class UndoHistory {
 	private const int MaxSteps = 200;

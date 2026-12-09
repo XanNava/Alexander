@@ -46,7 +46,15 @@ public sealed class CommandCatalog {
 			new("--confirm", "Required to actually delete.", IsBoolean: true)
 		], CommandSections.File),
 
-		new("/undo", "Reverses the last /mkdir, /make, /rm or /cd.", [
+		new("/copy", "Copies a file or folder into the current folder, under a free name if there is one by that name already.", [
+			new("--path", "File or folder to copy (from anywhere).")
+		], CommandSections.File),
+
+		new("/move", "Moves a file or folder into the current folder.", [
+			new("--path", "File or folder to move (from anywhere).")
+		], CommandSections.File),
+
+		new("/undo", "Reverses the last /mkdir, /make, /rm, /copy, /move or /cd.", [
 			new("--list", "Show what can be undone instead, newest first.", IsBoolean: true)
 		], CommandSections.File),
 
