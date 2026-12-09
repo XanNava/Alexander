@@ -2,6 +2,7 @@ using Alexander.Contracts;
 using Alexander.Graphics;
 using Alexander.Services.AI;
 using Alexander.Services.Automation;
+using Alexander.Services.Connections;
 using Alexander.Services.Database;
 using Alexander.Services.Desktop;
 using Alexander.Services.Explorer;
@@ -52,6 +53,7 @@ public static class CoreEntryPoint {
 			.AddAlexanderDesktop()
 			.AddAlexanderDatabase()
 			.AddAlexanderNightreign()
+			.AddAlexanderConnections()
 			.AddAlexanderToolPacks()
 			.AddAlexanderCommandHandlers();
 
@@ -122,6 +124,8 @@ public static class CoreEntryPoint {
 			provider.GetServices<IServiceWorkerSource>().ToArray();
 
 		public Task<string?> StartAsync(CancellationToken cancellationToken) {
+			// The page reader's receiver listens only once the user has made a token (and only one Shell holds the port).
+			provider.GetRequiredService<PageDataReceiver>().EnsureStarted();
 			return commandLayer.StartAsync(cancellationToken);
 		}
 
